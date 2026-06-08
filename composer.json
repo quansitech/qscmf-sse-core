@@ -2,7 +2,7 @@
     "name": "quansitech/qscmf-sse-core",
     "description": "Generic SSE (Server-Sent Events) wire protocol SDK for PHP — reader, writer, and handler hooks.",
     "type": "library",
-    "keywords": ["sse", "server-sent-events", "streaming", "psr-7", "guzzle"],
+    "keywords": ["sse", "server-sent-events", "streaming", "psr-7", "guzzle", "socket", "unix-socket"],
     "license": "MIT",
     "authors": [
         {

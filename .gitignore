@@ -1,2 +1,22 @@
 .phpunit.cache/
 phpunit.xml
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+
+# Logs
+*.log
+
+# Claude Code sessions
+.claude/
+
+# dual-model eval worktrees
+.worktrees/
+
+openspec
+
+vendor
