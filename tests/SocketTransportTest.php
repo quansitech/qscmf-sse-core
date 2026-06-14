@@ -216,6 +216,132 @@ class SocketTransportTest extends TestCase
     }
 
     // ---------------------------------------------------------------
+    // Multi-widget: dashboard_context passthrough (tasks 3.1)
+    //
+    // Core assertion: SocketTransport is payload-agnostic — it encodes the
+    // request frame (incl. dashboard_context) with JSON_UNESCAPED_UNICODE and
+    // never reads/rewrites/strips any field end-to-end.
+    // ---------------------------------------------------------------
+
+    /**
+     * Task 3.1: a request frame carrying dashboard_context (widget list, row
+     * cap, etc.) is JSON-encoded verbatim by sendFrame and survives the
+     * transact round-trip field-for-field; transact never strips it.
+     */
+    public function testSendFramePreservesDashboardContextVerbatim(): void
+    {
+        $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+        $this->assertNotFalse($pair);
+
+        $transport = new SocketTransport();
+        $requestFrame = [
+            'method' => 'generate',
+            'query' => 'SELECT 1',
+            'dashboard_context' => [
+                'widgets' => [
+                    ['widget_id' => 'w1', 'chart_type' => 'bar'],
+                    ['widget_id' => 'w2', 'chart_type' => 'line'],
+                ],
+                'row_limit' => 1000,
+                'label' => '中文仪表盘',
+            ],
+        ];
+
+        $transport->sendFrame($pair[0], $requestFrame);
+
+        // Inspect raw wire bytes: dashboard_context fields present, unescaped
+        $header = fread($pair[1], 4);
+        $length = unpack('N', $header)[1];
+        $wire = fread($pair[1], $length);
+
+        $this->assertStringContainsString('"dashboard_context"', $wire);
+        // JSON_UNESCAPED_UNICODE: the Chinese label is NOT \uXXXX-escaped
+        $this->assertStringContainsString('中文仪表盘', $wire);
+        $this->assertStringNotContainsString('\u', $wire);
+        $this->assertStringContainsString('"row_limit":1000', $wire);
+
+        // Decoded wire round-trips to the exact original frame
+        $decoded = json_decode($wire, true);
+        $this->assertSame($requestFrame, $decoded);
+
+        fclose($pair[0]);
+        fclose($pair[1]);
+    }
+
+    /**
+     * Task 3.1 (cont.): transact() forwards the request frame (incl.
+     * dashboard_context) to the upstream unchanged, and yields the response
+     * frames — it never reads/rewrites/strips the request payload.
+     */
+    public function testTransactForwardsDashboardContextToUpstreamUnchanged(): void
+    {
+        $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+        $this->assertNotFalse($pair);
+
+        $clientSocket = $pair[1];
+        $serverSocket = $pair[0];
+
+        $requestFrame = [
+            'method' => 'generate',
+            'dashboard_context' => [
+                'widgets' => [['widget_id' => 'w1']],
+                'row_limit' => 1000,
+            ],
+        ];
+
+        $responses = [['type' => 'DASHBOARD_INIT', 'data' => ['dashboard_id' => 'd1']]];
+
+        $transport = new class($clientSocket, $serverSocket, $responses) extends SocketTransport {
+            private $mockSocket;
+            private $serverSocket;
+            private array $responses;
+            public ?array $capturedRequest = null;
+
+            public function __construct($mockSocket, $serverSocket, array $responses, array $config = [])
+            {
+                parent::__construct($config);
+                $this->mockSocket = $mockSocket;
+                $this->serverSocket = $serverSocket;
+                $this->responses = $responses;
+            }
+
+            // Capture the frame the client forwards upstream (order: sendFrame
+            // is called AFTER connect(), so capture here, not in connect()).
+            public function sendFrame($socket, array $frame): void
+            {
+                $this->capturedRequest = $frame;
+                parent::sendFrame($socket, $frame);
+            }
+
+            public function connect()
+            {
+                // Queue the response frames on the server end before the client
+                // starts reading. The client's sendFrame() write is discarded
+                // to this same socket pair (server read side flushed below).
+                foreach ($this->responses as $frame) {
+                    $json = json_encode($frame, JSON_UNESCAPED_UNICODE);
+                    fwrite($this->serverSocket, pack('N', strlen($json)) . $json);
+                }
+                stream_socket_shutdown($this->serverSocket, STREAM_SHUT_WR);
+                return $this->mockSocket;
+            }
+        };
+
+        $received = [];
+        foreach ($transport->transact($requestFrame) as $frame) {
+            $received[] = $frame;
+        }
+
+        // Request frame reached upstream byte-faithfully (dashboard_context intact)
+        $this->assertSame($requestFrame, $transport->capturedRequest);
+        $this->assertArrayHasKey('dashboard_context', $transport->capturedRequest);
+
+        // Response frames yielded unchanged
+        $this->assertSame($responses, $received);
+        $this->assertFalse(is_resource($clientSocket));
+    }
+
+    // ---------------------------------------------------------------
     // 4. transact exception safety
     // ---------------------------------------------------------------
 

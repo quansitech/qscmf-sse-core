@@ -82,15 +82,23 @@ class SseWriter
     /**
      * Emit a framed SSE error event.
      *
-     * Wire format:
+     * Wire format (aligns with the downstream chat2viz contract —
+     * see sse-streaming-endpoint/spec.md and sse-progressive-frontend/spec.md):
      *   event: error
-     *   data: {"type":"error","error":{"code":"...","message":"..."}}
+     *   data: {"type":"<error_code>","info":"<human readable>"}
+     *
+     * - `type` carries the concrete error code (e.g. upstream_disconnected),
+     *   NOT the literal "error". The frontend Index.tsx error handler keys off
+     *   this field and the chat2viz contract mandates `type: "<error_code>"`.
+     * - `info` carries the human-readable message. No nested `error` block is
+     *   emitted — the contract shape is exactly {type, info}, and duplicating
+     *   the message in a nested block would be redundant wire weight.
      */
     public function sendError(string $code, string $message): void
     {
         $payload = json_encode([
-            'type' => 'error',
-            'error' => ['code' => $code, 'message' => $message],
+            'type' => $code,
+            'info' => $message,
         ], JSON_UNESCAPED_UNICODE);
         echo "event: error\ndata: {$payload}\n\n";
         $this->flush();

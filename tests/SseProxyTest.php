@@ -109,6 +109,139 @@ class SseProxyTest extends TestCase
     }
 
     // ---------------------------------------------------------------
+    // Multi-widget SSE passthrough (tasks 1.1-1.3, component level)
+    //
+    // Core assertion: the SseReader + SsePassthrough + SseWriter pipeline is
+    // event-name agnostic and forwards the new multi-widget event types
+    // (DASHBOARD_INIT / WIDGET_DATA_UPDATE / WIDGET_ERROR) byte-faithfully,
+    // preserving order, all payload fields, and never aborting on error frames.
+    // ---------------------------------------------------------------
+
+    /**
+     * Task 1.1: Multi-widget frame sequence (DASHBOARD_INIT + multiple
+     * WIDGET_DATA_UPDATE with distinct widget_id + WIDGET_ERROR) is forwarded
+     * frame-by-frame, order preserved, and WIDGET_ERROR does NOT interrupt
+     * subsequent frames.
+     */
+    public function testPassthroughMultiWidgetSequenceOrderAndNoAbortOnError(): void
+    {
+        $sse = ""
+            . "event: DASHBOARD_INIT\ndata: {\"dashboard_id\":\"d1\"}\n\n"
+            . "event: WIDGET_DATA_UPDATE\ndata: {\"widget_id\":\"w1\",\"row\":0}\n\n"
+            . "event: WIDGET_DATA_UPDATE\ndata: {\"widget_id\":\"w2\",\"row\":1}\n\n"
+            . "event: WIDGET_ERROR\ndata: {\"widget_id\":\"w3\",\"code\":\"boom\"}\n\n"
+            . "event: WIDGET_DATA_UPDATE\ndata: {\"widget_id\":\"w4\",\"row\":2}\n\n";
+
+        $response = new Psr7\Response(status: 200, body: Utils::streamFor($sse));
+
+        $writer = new SseWriter(autoStart: false);
+        $reader = new SseReader($response->getBody());
+
+        ob_start();
+        $reader->consume(new SsePassthrough($writer));
+        $output = ob_get_clean();
+
+        // Split into frames preserving order
+        $frames = array_values(array_filter(explode("\n\n", $output), fn ($f) => trim($f) !== ''));
+        $this->assertCount(5, $frames, 'all 5 multi-widget frames forwarded');
+
+        // Order preserved + per-frame event/data consistency
+        $this->assertSame('event: DASHBOARD_INIT', trim(explode("\n", $frames[0])[0]));
+        $this->assertStringContainsString('"dashboard_id":"d1"', $frames[0]);
+
+        $this->assertSame('event: WIDGET_DATA_UPDATE', trim(explode("\n", $frames[1])[0]));
+        $this->assertStringContainsString('"widget_id":"w1"', $frames[1]);
+
+        $this->assertSame('event: WIDGET_DATA_UPDATE', trim(explode("\n", $frames[2])[0]));
+        $this->assertStringContainsString('"widget_id":"w2"', $frames[2]);
+
+        // WIDGET_ERROR present ...
+        $this->assertSame('event: WIDGET_ERROR', trim(explode("\n", $frames[3])[0]));
+        $this->assertStringContainsString('"widget_id":"w3"', $frames[3]);
+        $this->assertStringContainsString('"code":"boom"', $frames[3]);
+
+        // ... and does NOT abort the subsequent WIDGET_DATA_UPDATE for w4
+        $this->assertSame('event: WIDGET_DATA_UPDATE', trim(explode("\n", $frames[4])[0]));
+        $this->assertStringContainsString('"widget_id":"w4"', $frames[4]);
+    }
+
+    /**
+     * Task 1.2: WIDGET_DATA_UPDATE payload carrying truncated:true,total:5000
+     * (computed upstream by the Python dispatcher) is preserved verbatim —
+     * this layer MUST NOT recompute row counts.
+     */
+    public function testPassthroughPreservesTruncatedAndTotalFromUpstream(): void
+    {
+        $payload = '{"widget_id":"w1","g2_spec":[],"truncated":true,"total":5000,"row_count":1000}';
+        $sse = "event: WIDGET_DATA_UPDATE\ndata: {$payload}\n\n";
+
+        $response = new Psr7\Response(status: 200, body: Utils::streamFor($sse));
+
+        $writer = new SseWriter(autoStart: false);
+        $reader = new SseReader($response->getBody());
+
+        ob_start();
+        $reader->consume(new SsePassthrough($writer));
+        $output = ob_get_clean();
+
+        $this->assertStringContainsString('"truncated":true', $output);
+        $this->assertStringContainsString('"total":5000', $output);
+        $this->assertStringContainsString('"row_count":1000', $output);
+
+        // Decode the forwarded data line and assert values are untouched
+        $this->assertStringContainsString('event: WIDGET_DATA_UPDATE', $output);
+        preg_match('/^data: (.+)$/m', $output, $m);
+        $decoded = json_decode($m[1], true);
+        $this->assertTrue($decoded['truncated']);
+        $this->assertSame(5000, $decoded['total']);
+    }
+
+    /**
+     * Task 1.3: DASHBOARD_INIT payload with nested layout array + widgets map
+     * is forwarded field-by-field, with no field injected/removed/renamed by
+     * SsePassthrough/SseWriter.
+     */
+    public function testPassthroughDashboardInitNestedStructureFieldByField(): void
+    {
+        $layout = [
+            ['widget_id' => 'w1', 'x' => 0, 'y' => 0, 'w' => 6, 'h' => 4],
+            ['widget_id' => 'w2', 'x' => 6, 'y' => 0, 'w' => 6, 'h' => 4],
+        ];
+        $widgetsMap = [
+            'w1' => ['type' => 'bar', 'title' => 'Sales'],
+            'w2' => ['type' => 'line', 'title' => 'Trend'],
+        ];
+        $payloadArr = [
+            'dashboard_id' => 'd1',
+            'layout' => $layout,
+            'widgets' => $widgetsMap,
+            'meta' => ['version' => 2, 'author' => 'system'],
+        ];
+        $payload = json_encode($payloadArr, JSON_UNESCAPED_UNICODE);
+        $sse = "event: DASHBOARD_INIT\ndata: {$payload}\n\n";
+
+        $response = new Psr7\Response(status: 200, body: Utils::streamFor($sse));
+
+        $writer = new SseWriter(autoStart: false);
+        $reader = new SseReader($response->getBody());
+
+        ob_start();
+        $reader->consume(new SsePassthrough($writer));
+        $output = ob_get_clean();
+
+        $this->assertStringContainsString('event: DASHBOARD_INIT', $output);
+
+        // Extract the forwarded data line and reconstruct the structure
+        preg_match('/^data: (.+)$/m', $output, $m);
+        $decoded = json_decode($m[1], true);
+
+        // No field injected/removed/renamed — exact structural round-trip
+        $this->assertSame($payloadArr, $decoded);
+        $this->assertSame($layout, $decoded['layout']);
+        $this->assertSame($widgetsMap, $decoded['widgets']);
+    }
+
+    // ---------------------------------------------------------------
     // End-to-end SseProxy::passthrough() smoke tests.
     //
     // SseProxy::passthrough() calls clearOutputBuffers() which destroys ALL
@@ -157,6 +290,29 @@ class SseProxyTest extends TestCase
     {
         $initialLevel = ob_get_level();
         $response = new Psr7\Response(status: 200, body: Utils::streamFor(''));
+
+        SseProxy::passthrough($response);
+
+        $this->restoreObLevel($initialLevel);
+        $this->assertTrue(true);
+    }
+
+    /**
+     * Task 1.4: End-to-end smoke for the full multi-widget stream through
+     * SseProxy::passthrough(). Output correctness is covered by the
+     * component-level tests above; this only asserts no exception escapes.
+     *
+     * @runInSeparateProcess
+     */
+    public function testPassthroughMultiWidgetStreamEndToEndNoThrow(): void
+    {
+        $initialLevel = ob_get_level();
+        $sse = ""
+            . "event: DASHBOARD_INIT\ndata: {\"dashboard_id\":\"d1\"}\n\n"
+            . "event: WIDGET_DATA_UPDATE\ndata: {\"widget_id\":\"w1\",\"g2_spec\":[],\"truncated\":true,\"total\":5000}\n\n"
+            . "event: WIDGET_ERROR\ndata: {\"widget_id\":\"w2\",\"code\":\"boom\"}\n\n";
+
+        $response = new Psr7\Response(status: 200, body: Utils::streamFor($sse));
 
         SseProxy::passthrough($response);
 

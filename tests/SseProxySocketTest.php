@@ -171,6 +171,79 @@ class SseProxySocketTest extends TestCase
     }
 
     // ---------------------------------------------------------------
+    // Multi-widget frame→SSE bridging (tasks 2.1-2.3, component level)
+    //
+    // Core assertion: the default frame→SSE mapping in SseProxy::socket() is
+    // type-agnostic — it forwards the new multi-widget event types verbatim,
+    // still filters only ping/pong, and never drops unknown (non ping/pong)
+    // event types.
+    // ---------------------------------------------------------------
+
+    /**
+     * Task 2.1: frames with type DASHBOARD_INIT / WIDGET_DATA_UPDATE /
+     * WIDGET_ERROR map to event:<type> lines with their data verbatim.
+     */
+    public function testDefaultMappingForwardsMultiWidgetFrames(): void
+    {
+        $output = $this->captureDefaultMapping([
+            ['type' => 'DASHBOARD_INIT', 'data' => ['dashboard_id' => 'd1']],
+            ['type' => 'WIDGET_DATA_UPDATE', 'data' => ['widget_id' => 'w1', 'row' => 0]],
+            ['type' => 'WIDGET_ERROR', 'data' => ['widget_id' => 'w2', 'code' => 'boom']],
+        ]);
+
+        $this->assertStringContainsString('event: DASHBOARD_INIT', $output);
+        $this->assertStringContainsString('"dashboard_id":"d1"', $output);
+
+        $this->assertStringContainsString('event: WIDGET_DATA_UPDATE', $output);
+        $this->assertStringContainsString('"widget_id":"w1"', $output);
+
+        $this->assertStringContainsString('event: WIDGET_ERROR', $output);
+        $this->assertStringContainsString('"widget_id":"w2"', $output);
+        $this->assertStringContainsString('"code":"boom"', $output);
+    }
+
+    /**
+     * Task 2.2: ping/pong interleaved among multi-widget frames are still
+     * filtered; multi-widget frames reach output unaffected.
+     */
+    public function testDefaultMappingFiltersPingPongAmongMultiWidgetFrames(): void
+    {
+        $output = $this->captureDefaultMapping([
+            ['type' => 'DASHBOARD_INIT', 'data' => ['dashboard_id' => 'd1']],
+            ['type' => 'ping'],
+            ['type' => 'WIDGET_DATA_UPDATE', 'data' => ['widget_id' => 'w1']],
+            ['type' => 'pong'],
+            ['type' => 'WIDGET_ERROR', 'data' => ['widget_id' => 'w2', 'code' => 'x']],
+        ]);
+
+        $this->assertStringContainsString('event: DASHBOARD_INIT', $output);
+        $this->assertStringContainsString('event: WIDGET_DATA_UPDATE', $output);
+        $this->assertStringContainsString('event: WIDGET_ERROR', $output);
+
+        $this->assertStringNotContainsString('event: ping', $output);
+        $this->assertStringNotContainsString('event: pong', $output);
+    }
+
+    /**
+     * Task 2.3: an unregistered frame type (non ping/pong) reaches output with
+     * its event: line equal to the frame type — default mapping does NOT drop
+     * unknown types.
+     */
+    public function testDefaultMappingDoesNotDropUnknownType(): void
+    {
+        $output = $this->captureDefaultMapping([
+            ['type' => 'UNKNOWN_TYPE', 'data' => ['whatever' => 1]],
+            ['type' => 'WIDGET_DATA_UPDATE', 'data' => ['widget_id' => 'w1']],
+        ]);
+
+        $this->assertStringContainsString('event: UNKNOWN_TYPE', $output);
+        $this->assertStringContainsString('"whatever":1', $output);
+
+        // Following multi-widget frame still arrives
+        $this->assertStringContainsString('event: WIDGET_DATA_UPDATE', $output);
+    }
+
+    // ---------------------------------------------------------------
     // 4. Integration: SseProxy::socket() completes without throwing
     // ---------------------------------------------------------------
 
@@ -194,6 +267,84 @@ class SseProxySocketTest extends TestCase
         }
 
         $this->assertTrue(true);
+    }
+
+    /**
+     * Task 2.4: End-to-end smoke — SseProxy::socket() runs a full multi-widget
+     * frame sequence without throwing. Output correctness is covered by the
+     * component-level tests above.
+     *
+     * @runInSeparateProcess
+     */
+    public function testSocketMultiWidgetFramesEndToEndNoThrow(): void
+    {
+        $transport = $this->createMockTransport([
+            ['type' => 'DASHBOARD_INIT', 'data' => ['dashboard_id' => 'd1']],
+            ['type' => 'WIDGET_DATA_UPDATE', 'data' => ['widget_id' => 'w1']],
+            ['type' => 'WIDGET_ERROR', 'data' => ['widget_id' => 'w2', 'code' => 'boom']],
+        ]);
+
+        $initialLevel = ob_get_level();
+
+        SseProxy::socket($transport, ['method' => 'test']);
+
+        while (ob_get_level() < $initialLevel) {
+            ob_start();
+        }
+
+        $this->assertTrue(true);
+    }
+
+    // ---------------------------------------------------------------
+    // Multi-widget: request-frame dashboard_context transparency (task 3.2)
+    //
+    // SseProxy::socket() must pass $requestFrame straight through to
+    // transact() without parsing/reading its contents (incl. dashboard_context).
+    // ---------------------------------------------------------------
+
+    /**
+     * Task 3.2: SseProxy::socket() forwards $requestFrame (carrying
+     * dashboard_context) to transact() verbatim — it never parses or rewrites
+     * the frame body.
+     *
+     * @runInSeparateProcess
+     */
+    public function testSocketPassesRequestFrameWithDashboardContextVerbatim(): void
+    {
+        $requestFrame = [
+            'method' => 'generate',
+            'dashboard_context' => [
+                'widgets' => [['widget_id' => 'w1'], ['widget_id' => 'w2']],
+                'row_limit' => 1000,
+            ],
+        ];
+
+        $transport = new class() extends SocketTransport {
+            public ?array $captured = null;
+
+            public function connect()
+            {
+                return null;
+            }
+
+            public function transact(array $requestFrame): \Generator
+            {
+                $this->captured = $requestFrame;
+                yield ['type' => 'DASHBOARD_INIT', 'data' => []];
+            }
+        };
+
+        $initialLevel = ob_get_level();
+
+        SseProxy::socket($transport, $requestFrame);
+
+        while (ob_get_level() < $initialLevel) {
+            ob_start();
+        }
+
+        // The frame reached transact() byte-faithfully — dashboard_context intact
+        $this->assertSame($requestFrame, $transport->captured);
+        $this->assertArrayHasKey('dashboard_context', $transport->captured);
     }
 
     // ---------------------------------------------------------------
