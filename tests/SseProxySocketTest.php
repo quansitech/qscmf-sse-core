@@ -391,4 +391,77 @@ class SseProxySocketTest extends TestCase
         $this->assertTrue($r->isStatic());
         $this->assertSame('void', $r->getReturnType()->getName());
     }
+
+    // ---------------------------------------------------------------
+    // unify-widget-data-contract: data envelope fidelity through the SOCKET
+    // path (SseProxy::socket). Same invariant as the HTTP passthrough path —
+    // the socket default mapping MUST NOT transform the `data` field.
+    // ---------------------------------------------------------------
+
+    /**
+     * Task 2.1: WIDGET_DATA_UPDATE with envelope {rows, columns} forwarded
+     * through socket default mapping — envelope preserved verbatim.
+     */
+    public function testSocketDefaultMappingPreservesDataEnvelope(): void
+    {
+        $output = $this->captureDefaultMapping([
+            ['type' => 'WIDGET_DATA_UPDATE', 'data' => ['widget_id' => 'w1', 'data' => ['rows' => [['x' => 'a', 'y' => 1]], 'columns' => ['x', 'y']]]],
+        ]);
+
+        $this->assertStringContainsString('event: WIDGET_DATA_UPDATE', $output);
+        // Envelope {rows, columns} must survive the socket default mapping
+        $decoded = json_decode(substr($output, strpos($output, 'data: ') + 6), true);
+        $this->assertIsArray($decoded['data']['rows']);
+        $this->assertIsArray($decoded['data']['columns']);
+        $this->assertSame('a', $decoded['data']['rows'][0]['x']);
+    }
+
+    /**
+     * Task 2.2: Two consecutive WIDGET_DATA_UPDATE frames (envelope + bare)
+     * interleaved with a ping frame — each data shape preserved, ping filtered.
+     */
+    public function testSocketTwoFramesDifferentShapesWithPingPreserved(): void
+    {
+        $output = $this->captureDefaultMapping([
+            ['type' => 'WIDGET_DATA_UPDATE', 'data' => ['widget_id' => 'w1', 'data' => ['rows' => [['a' => 1]], 'columns' => ['a']]]],
+            ['type' => 'ping', 'data' => []],
+            ['type' => 'WIDGET_DATA_UPDATE', 'data' => ['widget_id' => 'w2', 'data' => [['b' => 2]]]],
+        ]);
+
+        // ping filtered (no event: ping in output)
+        $this->assertStringNotContainsString('event: ping', $output);
+        // Both widget frames present with their own shape
+        $this->assertEquals(2, substr_count($output, 'event: WIDGET_DATA_UPDATE'));
+        $this->assertStringContainsString('"rows"', $output);
+        // w2's bare array also present — find the w2 frame and decode it
+        $lines = explode("\n\n", trim($output));
+        $w2Data = null;
+        foreach ($lines as $line) {
+            if (strpos($line, 'w2') !== false && strpos($line, 'data: ') !== false) {
+                $w2Data = json_decode(substr($line, strpos($line, 'data: ') + 6), true);
+            }
+        }
+        $this->assertNotNull($w2Data);
+        $this->assertIsArray($w2Data['data']);
+        // bare array: data is a list, not {rows,columns}
+        $this->assertArrayNotHasKey('rows', $w2Data['data']);
+    }
+
+    /**
+     * Task 2.3: WIDGET_DATA_UPDATE with bare Row[] array (no envelope) through
+     * socket path — stays bare, not wrapped.
+     */
+    public function testSocketDefaultMappingPreservesBareRowArray(): void
+    {
+        $output = $this->captureDefaultMapping([
+            ['type' => 'WIDGET_DATA_UPDATE', 'data' => ['widget_id' => 'w1', 'data' => [['month' => 'Jan', 'v' => 100]]]],
+        ]);
+
+        $this->assertStringContainsString('event: WIDGET_DATA_UPDATE', $output);
+        $decoded = json_decode(substr($output, strpos($output, 'data: ') + 6), true);
+        // Bare array: data is a list of objects, not wrapped in {rows, columns}
+        $this->assertIsArray($decoded['data']);
+        $this->assertArrayNotHasKey('rows', $decoded['data']);
+        $this->assertSame('Jan', $decoded['data'][0]['month']);
+    }
 }

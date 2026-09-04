@@ -4,6 +4,7 @@
     "type": "library",
     "keywords": ["sse", "server-sent-events", "streaming", "psr-7", "guzzle", "socket", "unix-socket"],
     "license": "MIT",
+    "version": "1.1.0",
     "authors": [
         {
             "name": "xhiny",

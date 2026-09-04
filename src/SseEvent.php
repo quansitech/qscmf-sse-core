@@ -99,6 +99,12 @@ readonly class SseEvent
 
     /**
      * Serialize this event back to SSE wire format.
+     *
+     * declarative-dsl-v3: the Python side is the authoritative source for
+     * plugin_spec shape. The modify-mode fix (Python _widget_from_dict_entry)
+     * ensures non-g2 widgets carry their plugin_spec correctly, so the SSE
+     * relay no longer needs to normalize empty arrays (which previously caused
+     * empty-list fields like transform:[] to collapse to {}).
      */
     public function frame(): string
     {
