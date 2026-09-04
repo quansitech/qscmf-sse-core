@@ -19,4 +19,7 @@ Thumbs.db
 
 openspec
 
+vendor.codegraph/
 vendor
+vendor.codegraph/
+.codegraph/
